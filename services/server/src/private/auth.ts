@@ -59,6 +59,8 @@ export class OwnerOAuth implements OAuthServerProvider {
       path: '/',
       maxAge: 300_000
     });
+    // no-referrer makes browser form POSTs send Origin: null. Never send the query string.
+    res.set('Referrer-Policy', 'strict-origin');
     res.set(
       'Content-Security-Policy',
       "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://chatgpt.com"
@@ -103,7 +105,7 @@ export class OwnerOAuth implements OAuthServerProvider {
     const item = this.pending.get(id);
     const cookie = req.headers.cookie?.match(/(?:^|;\s*)__Host-tp=([\w-]{43})(?:;|$)/)?.[1];
     if (!item || !cookie || item.expires <= this.now() || hash(cookie) !== item.cookie) {
-      res.sendStatus(403);
+      res.status(403).type('text').send('授权会话已失效。请允许本站 Cookie，返回原入口重新发起，并在 5 分钟内提交最新页面。');
       return;
     }
     this.pending.delete(id);
@@ -127,7 +129,7 @@ export class OwnerOAuth implements OAuthServerProvider {
       !/^[\w-]{43,128}$/.test(key) ||
       !timingSafeEqual(Buffer.from(hash(key), 'hex'), Buffer.from(this.cfg.ownerHash, 'hex'))
     ) {
-      res.sendStatus(403);
+      res.status(403).type('text').send('房主授权口令校验失败。请重新发起授权，使用房主口令原文，切勿填写房间密钥、哈希值或客户端密钥。');
       return;
     }
     if (!p) {

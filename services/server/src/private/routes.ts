@@ -138,7 +138,7 @@ export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => Retur
   });
   router.post('/oauth/confirm', form, (req, res) => {
     if (req.headers.origin !== c.origin) {
-      res.sendStatus(403);
+      res.status(403).type('text').send('无法验证表单来源。请从原入口重新发起授权，不要重新提交旧表单。');
       return;
     }
     provider.confirm(req, res);

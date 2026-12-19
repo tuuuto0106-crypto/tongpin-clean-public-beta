@@ -97,6 +97,7 @@ function http(base: string) {
     });
   async function approve(page: Response, key = owner, decision = 'allow', origin = c.origin) {
     assert.equal(page.status, 200);
+    assert.equal(page.headers.get('referrer-policy'), 'strict-origin');
     const nonce = (await page.text()).match(/name="nonce" value="([^"]+)"/)?.[1];
     assert.ok(nonce);
     return form(
@@ -177,7 +178,12 @@ test('T02 PKCE S256, client, redirect, resource, expiry and opaque tokens', asyn
     assert.equal(url.searchParams.get('iss'), c.origin);
     assert.ok(url.searchParams.has('error'));
   }
-  assert.equal((await f.approve(await f.start(), rnd())).status, 403);
+  const wrong = await f.approve(await f.start(), rnd());
+  assert.equal(wrong.status, 403);
+  assert.match(await wrong.text(), /房主授权口令校验失败/);
+  const opaque = await f.approve(await f.start(), owner, 'allow', 'null');
+  assert.equal(opaque.status, 403);
+  assert.match(await opaque.text(), /无法验证表单来源/);
   assert.equal((await f.approve(await f.start(), owner, 'allow', 'https://other.invalid')).status, 403);
   assert.equal(
     new URL((await f.approve(await f.start(), owner, 'deny')).headers.get('location')!).searchParams.get(
