@@ -124,7 +124,7 @@ export async function handleMcpRequest(store: RoomStore, req: Request, res: Resp
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (error) {
-    console.error('MCP request failed', error);
+    console.error('MCP request failed');
     if (!res.headersSent) {
       res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
     }

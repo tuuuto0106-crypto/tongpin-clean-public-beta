@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { mountPrivate } from './private/routes.js';
 import cors from 'cors';
 import express from 'express';
 import { handleMcpRequest } from './mcp.js';
@@ -12,6 +13,7 @@ await store.load();
 
 const app = express();
 app.disable('x-powered-by');
+mountPrivate(app, store, process.env);
 app.use(cors());
 app.use(express.json({ limit: '128kb' }));
 app.use(express.static(new URL('../public', import.meta.url).pathname));
@@ -149,6 +151,7 @@ app.post('/mcp', (req, res) => void handleMcpRequest(store, req, res));
 app.get('/mcp', (_req, res) => res.status(405).json({ error: 'POST_ONLY' }));
 app.delete('/mcp', (_req, res) => res.status(405).json({ error: 'POST_ONLY' }));
 
-createServer(app).listen(port, '0.0.0.0', () => {
-  console.log(`Tongpin Clean listening on http://0.0.0.0:${port}`);
+const host = process.env.NODE_ENV === 'test' ? '127.0.0.1' : '0.0.0.0';
+createServer(app).listen(port, host, () => {
+  console.log(`Tongpin Clean listening on http://${host}:${port}`);
 });
