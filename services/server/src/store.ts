@@ -31,6 +31,25 @@ export class RoomStore {
     return this.writeQueue;
   }
 
+  // Startup only. Never replace an existing room or issue a command.
+  async provisionBoundRoom(code: string, secret: string): Promise<void> {
+    if (this.rooms.has(code)) {
+      this.authenticate(code, secret);
+      return;
+    }
+    const now = Date.now();
+    this.rooms.set(code, {
+      code, secret, createdAt: now, updatedAt: now, revision: 0,
+      playback: null, pendingCommand: null, lastCommandResult: null, notes: []
+    });
+    try {
+      await this.persist();
+    } catch {
+      this.rooms.delete(code);
+      throw new Error('Bound room unavailable');
+    }
+  }
+
   async create(): Promise<Room> {
     let code = roomCode();
     while (this.rooms.has(code)) code = roomCode();

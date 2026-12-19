@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { mountPrivate } from './private/routes.js';
+import { config } from './private/config.js';
 import cors from 'cors';
 import express from 'express';
 import { handleMcpRequest } from './mcp.js';
@@ -10,6 +11,14 @@ const port = Number(process.env.PORT ?? 3000);
 const dataFile = process.env.DATA_FILE ?? './data/rooms.json';
 const store = new RoomStore(dataFile);
 await store.load();
+if (process.env.PRIVATE_MCP_ENABLED === 'true' && process.env.CREATE_BOUND_ROOM_IF_MISSING === 'true') {
+  try {
+    const { code, secret } = config(process.env);
+    await store.provisionBoundRoom(code, secret);
+  } catch {
+    console.error('Bound room not provisioned. Check configuration and storage.');
+  }
+}
 
 const app = express();
 app.disable('x-powered-by');

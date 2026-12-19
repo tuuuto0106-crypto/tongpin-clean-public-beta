@@ -531,3 +531,24 @@ test('T13 grant rotation, revocation, replay, independent control denial and zer
   }
   assert.ok(spies.every((s) => s.mock.callCount() === 0));
 });
+
+test('T14 opt-in startup recreates an empty binding, never overwrites existing data', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-free-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'rooms.json');
+  const store = new RoomStore(file);
+  await store.load();
+  await store.provisionBoundRoom(c.code, c.secret);
+  const reloaded = new RoomStore(file);
+  await reloaded.load();
+  const room = reloaded.authenticate(c.code, c.secret);
+  assert.equal(room.playback, null);
+  assert.equal(room.pendingCommand, null);
+  assert.equal(room.notes.length, 0);
+  await reloaded.publishPlayback(c.code, c.secret, sample().playback!);
+  const before = readFileSync(file);
+  await reloaded.provisionBoundRoom(c.code, c.secret);
+  await assert.rejects(reloaded.provisionBoundRoom(c.code, rnd().slice(0,32)));
+  assert.deepEqual(readFileSync(file), before);
+  assert.equal(reloaded.authenticate(c.code,c.secret).playback?.title, 'Demo');
+});
