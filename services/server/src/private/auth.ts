@@ -11,18 +11,32 @@ import {
   InvalidScopeError,
   InvalidRequestError
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { path, scope, type Config } from './config.js';
+import { path, scope, control, notes, supportedScopes, type Config } from './config.js';
+
+function requested(input: string[] | undefined, allowed = supportedScopes) {
+  const values = input?.length ? input : [scope];
+  if (!values.includes(scope) || values.some((s) => !allowed.includes(s)))
+    throw new InvalidScopeError('Unsupported permissions');
+  return supportedScopes.filter((s) => values.includes(s));
+}
 
 const random = () => randomBytes(32).toString('base64url');
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 type Pending = { expires: number; cookie: string; request?: AuthorizationParams };
-type Grant = { access: string; refresh: string; expiry: number; until: number; spent: Set<string> };
+type Grant = {
+  access: string;
+  refresh: string;
+  expiry: number;
+  until: number;
+  spent: Set<string>;
+  scopes: string[];
+};
 
 // One owner, one registered client, one active grant. All grants die on restart.
 // The SDK validates client credentials and S256 before exchangeAuthorizationCode.
 export class OwnerOAuth implements OAuthServerProvider {
   private pending = new Map<string, Pending>();
-  private code?: { digest: string; expires: number; challenge: string };
+  private code?: { digest: string; expires: number; challenge: string; scopes: string[] };
   private grant?: Grant;
   readonly resource: string;
   constructor(
@@ -39,7 +53,7 @@ export class OwnerOAuth implements OAuthServerProvider {
             client_secret: this.cfg.clientSecret,
             redirect_uris: [this.cfg.redirect],
             token_endpoint_auth_method: 'client_secret_post',
-            scope
+            scope: supportedScopes.join(' ')
           }
         : undefined
   };
@@ -65,7 +79,12 @@ export class OwnerOAuth implements OAuthServerProvider {
       'Content-Security-Policy',
       "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://chatgpt.com"
     );
-    const label = request ? '允许 ChatGPT 只读访问' : '撤销全部 ChatGPT 授权';
+    const permissions = request?.scopes ?? [];
+    const label = !request
+      ? '撤销全部 ChatGPT 授权'
+      : permissions.length > 1
+        ? '允许 ChatGPT 使用以下权限'
+        : '允许 ChatGPT 只读访问';
     res
       .type('html')
       .send(
@@ -75,7 +94,14 @@ export class OwnerOAuth implements OAuthServerProvider {
           '<style>body{font:16px/1.7 system-ui;background:#f1f6f5;color:#123539;margin:0;padding:5vw}main{max-width:29rem;margin:6vh auto;padding:2rem;background:white;border-radius:1rem}h1{font-size:1.55rem}input,button{padding:.75rem;font:inherit;border:1px solid #92a9ab;border-radius:.5rem}input{display:block;width:100%;box-sizing:border-box;margin:.4rem 0 1rem}button{cursor:pointer;margin:.25rem;background:#08635c;color:white}button+button{color:#123539;background:white}</style>',
           '<main><strong>同频 Clean · 私人连接</strong><h1>' + label + '</h1>',
           request
-            ? '<p>仅分享绑定房间的歌曲、播放器、歌词、进度与播放状态。新授权将替换旧授权。不能控制播放。</p>'
+            ? '<p>仅限绑定房间，新授权将替换旧授权。</p><ul><li>读取歌曲、播放器、歌词、进度与播放状态</li>' +
+              (permissions.includes(control)
+                ? '<li>控制手机播放、暂停、切歌、跳转及搜索播放，可能发出声音或打开播放器。读取命令状态。</li>'
+                : '') +
+              (permissions.includes(notes)
+                ? '<li>添加听歌笔记，房间成员可见，最多保留最近 200 条。</li>'
+                : '') +
+              '</ul><p>授权在服务重启或撤销时失效，最长 7 天。</p>'
             : '<p>所有现有授权和待确认请求将立即失效。</p>',
           '<p>仅在你本人发起操作时继续。请输入独立的房主授权口令，切勿输入房间密钥。</p>',
           '<form method="post" action="/oauth/confirm"><input type="hidden" name="nonce" value="' + id + '">',
@@ -97,15 +123,17 @@ export class OwnerOAuth implements OAuthServerProvider {
       p.redirectUri !== this.cfg.redirect
     )
       throw new InvalidRequestError('Invalid authorization request');
-    if (p.scopes?.some((s) => s !== scope)) throw new InvalidScopeError('Only playback:read is available');
-    this.page(res, p);
+    this.page(res, { ...p, scopes: requested(p.scopes) });
   }
   confirm(req: Request, res: Response) {
     const id = req.body?.nonce;
     const item = this.pending.get(id);
     const cookie = req.headers.cookie?.match(/(?:^|;\s*)__Host-tp=([\w-]{43})(?:;|$)/)?.[1];
     if (!item || !cookie || item.expires <= this.now() || hash(cookie) !== item.cookie) {
-      res.status(403).type('text').send('授权会话已失效。请允许本站 Cookie，返回原入口重新发起，并在 5 分钟内提交最新页面。');
+      res
+        .status(403)
+        .type('text')
+        .send('授权会话已失效。请允许本站 Cookie，返回原入口重新发起，并在 5 分钟内提交最新页面。');
       return;
     }
     this.pending.delete(id);
@@ -129,7 +157,12 @@ export class OwnerOAuth implements OAuthServerProvider {
       !/^[\w-]{43,128}$/.test(key) ||
       !timingSafeEqual(Buffer.from(hash(key), 'hex'), Buffer.from(this.cfg.ownerHash, 'hex'))
     ) {
-      res.status(403).type('text').send('房主授权口令校验失败。请重新发起授权，使用房主口令原文，切勿填写房间密钥、哈希值或客户端密钥。');
+      res
+        .status(403)
+        .type('text')
+        .send(
+          '房主授权口令校验失败。请重新发起授权，使用房主口令原文，切勿填写房间密钥、哈希值或客户端密钥。'
+        );
       return;
     }
     if (!p) {
@@ -140,7 +173,12 @@ export class OwnerOAuth implements OAuthServerProvider {
       return;
     }
     const code = random();
-    this.code = { digest: hash(code), challenge: p.codeChallenge, expires: this.now() + 60_000 };
+    this.code = {
+      digest: hash(code),
+      challenge: p.codeChallenge,
+      expires: this.now() + 60_000,
+      scopes: requested(p.scopes)
+    };
     callback.searchParams.set('code', code);
     res.redirect(303, callback.href);
   }
@@ -164,13 +202,13 @@ export class OwnerOAuth implements OAuthServerProvider {
     redirect?: string,
     resource?: URL
   ) {
-    this.validCode(client, code);
+    const approved = this.validCode(client, code);
     if (redirect !== this.cfg.redirect || resource?.href !== this.resource)
       throw new InvalidGrantError('Invalid binding');
     this.code = undefined;
-    return this.issue(this.now() + 7 * 86400_000, new Set());
+    return this.issue(this.now() + 7 * 86400_000, new Set(), approved.scopes);
   }
-  private issue(until: number, spent: Set<string>) {
+  private issue(until: number, spent: Set<string>, scopes: string[]) {
     const access = random(),
       refresh = random();
     const lifetime = Math.min(600, Math.floor((until - this.now()) / 1000));
@@ -180,13 +218,14 @@ export class OwnerOAuth implements OAuthServerProvider {
       refresh: hash(refresh),
       expiry: this.now() + lifetime * 1000,
       until,
-      spent
+      spent,
+      scopes
     };
     return {
       token_type: 'Bearer',
       access_token: access,
       refresh_token: refresh,
-      scope,
+      scope: scopes.join(' '),
       expires_in: lifetime
     };
   }
@@ -195,12 +234,12 @@ export class OwnerOAuth implements OAuthServerProvider {
       key = hash(token);
     if (client.client_id !== this.cfg.clientId || (resource && resource.href !== this.resource))
       throw new InvalidGrantError('Invalid binding');
-    if (scopes?.some((s) => s !== scope)) throw new InvalidScopeError('Invalid scope');
     if (g?.spent.has(key)) this.grant = undefined;
     if (!g || key !== g.refresh || g.until <= this.now() || g.spent.size >= 4096)
       throw new InvalidGrantError('Invalid refresh token');
+    const next = requested(scopes?.length ? scopes : g.scopes, g.scopes);
     g.spent.add(key);
-    return this.issue(g.until, g.spent);
+    return this.issue(g.until, g.spent, next);
   }
   async verifyAccessToken(token: string) {
     const g = this.grant;
@@ -209,7 +248,7 @@ export class OwnerOAuth implements OAuthServerProvider {
     return {
       token,
       clientId: this.cfg.clientId,
-      scopes: [scope],
+      scopes: [...g.scopes],
       expiresAt: Math.floor(g.expiry / 1000),
       resource: new URL(this.resource),
       extra: { sub: 'owner', iss: this.cfg.origin }

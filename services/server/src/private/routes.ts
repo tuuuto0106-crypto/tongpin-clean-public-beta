@@ -3,15 +3,16 @@ import { authorizationHandler } from '@modelcontextprotocol/sdk/server/auth/hand
 import { tokenHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/token.js';
 import { revocationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/revoke.js';
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
-import type { RoomStore } from '../store.js';
+import { perform, receipt, type BoundStore, type Action } from './actions.js';
 import { OwnerOAuth } from './auth.js';
-import { config, path, scope, metadata, type Config } from './config.js';
+import { config, path, scope, supportedScopes, metadata, type Config } from './config.js';
 import { project } from './playback.js';
 import { privateMcp } from './mcp.js';
 
 export function requireRead(c: Config, verifier: OAuthTokenVerifier): RequestHandler {
   return async (req, res, next) => {
-    const challenge = 'Bearer resource_metadata="' + c.origin + metadata + '", scope="' + scope + '"';
+    const challenge =
+      'Bearer resource_metadata="' + c.origin + metadata + '", scope="' + supportedScopes.join(' ') + '"';
     const reject = () => res.set('WWW-Authenticate', challenge).sendStatus(401);
     const token = req.headers.authorization?.match(/^Bearer ([\w-]{43})$/i)?.[1];
     if (!token) {
@@ -34,6 +35,7 @@ export function requireRead(c: Config, verifier: OAuthTokenVerifier): RequestHan
         res.set('WWW-Authenticate', challenge + ', error="insufficient_scope"').sendStatus(403);
         return;
       }
+      res.locals.scopes = auth.scopes;
     } catch {
       reject();
       return;
@@ -53,27 +55,38 @@ const endpoints = [
   '/oauth/confirm',
   '/oauth/manage'
 ];
-export function mountPrivate(app: Express, store: Pick<RoomStore, 'authenticate'>, env: NodeJS.ProcessEnv) {
+export function mountPrivate(app: Express, store: BoundStore, env: NodeJS.ProcessEnv) {
   if (env.PRIVATE_MCP_ENABLED !== 'true') return;
   try {
     const c = config(env);
     const provider = new OwnerOAuth(c);
     app.use(
-      privateRoutes(c, provider, () => {
-        const result = project(store.authenticate(c.code, c.secret));
-        // Also guard against a secret copied verbatim into a track title or lyric.
-        const encoded = JSON.stringify(result);
-        if ([c.secret, c.clientSecret, c.ownerHash].some((s) => encoded.includes(s)))
-          throw new Error('Private data blocked');
-        return result;
-      })
+      privateRoutes(
+        c,
+        provider,
+        (withReceipt) => {
+          const room = store.authenticate(c.code, c.secret);
+          const result = { ...project(room), ...(withReceipt ? { lastCommand: receipt(room) } : {}) };
+          // Also guard against a secret copied verbatim into a track title or lyric.
+          const encoded = JSON.stringify(result);
+          if ([c.secret, c.clientSecret, c.ownerHash].some((s) => encoded.includes(s)))
+            throw new Error('Private data blocked');
+          return result;
+        },
+        (action) => perform(store, c, action)
+      )
     );
   } catch {
     console.error('Private MCP disabled: check configuration');
   }
 }
 
-export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => ReturnType<typeof project>) {
+export function privateRoutes(
+  c: Config,
+  provider: OwnerOAuth,
+  read: (withReceipt: boolean) => ReturnType<typeof project>,
+  write?: (action: Action) => ReturnType<typeof perform>
+) {
   const router = express.Router();
   const resource = c.origin + path;
   const methods = ['client_secret_post', 'client_secret_basic'];
@@ -87,7 +100,7 @@ export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => Retur
     next();
   });
   router.get(metadata, (_req, res) => {
-    res.json({ resource, authorization_servers: [c.origin], scopes_supported: [scope] });
+    res.json({ resource, authorization_servers: [c.origin], scopes_supported: supportedScopes });
   });
   router.get(discovery, (_req, res) => {
     res.json({
@@ -97,7 +110,7 @@ export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => Retur
       revocation_endpoint: c.origin + '/revoke',
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
-      scopes_supported: [scope],
+      scopes_supported: supportedScopes,
       code_challenge_methods_supported: ['S256'],
       authorization_response_iss_parameter_supported: true,
       token_endpoint_auth_methods_supported: methods,
@@ -205,9 +218,13 @@ export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => Retur
       if (body.method === 'tools/call') {
         const args = body.params?.arguments;
         if (
-          body.params?.name !== 'get_room' ||
+          typeof body.params?.name !== 'string' ||
+          !(typeof body.id === 'string' || Number.isSafeInteger(body.id)) ||
           (args !== undefined &&
-            (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length)) ||
+            (!args ||
+              typeof args !== 'object' ||
+              Array.isArray(args) ||
+              Object.prototype.hasOwnProperty.call(args, '__proto__'))) ||
           Object.keys(body.params).some((k) => !['name', 'arguments', '_meta'].includes(k))
         ) {
           res.json({
@@ -218,7 +235,26 @@ export function privateRoutes(c: Config, provider: OwnerOAuth, read: () => Retur
           return;
         }
       }
-      await privateMcp(req, res, read);
+      await privateMcp(
+        req,
+        res,
+        read,
+        res.locals.scopes,
+        write &&
+          (async (action) => {
+            // Recheck the live grant after body parsing, immediately before any mutation.
+            const token = req.headers.authorization!.slice(7);
+            const verified = await provider.verifyAccessToken(token);
+            const payload = JSON.stringify(action);
+            if (
+              [token, c.secret, c.ownerHash, c.clientSecret].some((s) => payload.includes(s)) ||
+              !verified.scopes.every((s) => res.locals.scopes.includes(s)) ||
+              !res.locals.scopes.every((s: string) => verified.scopes.includes(s))
+            )
+              throw new Error();
+            return write(action);
+          })
+      );
     }
   );
   router.use(endpoints, (_req, res) => {

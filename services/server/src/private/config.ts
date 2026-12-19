@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod/v4';
 
 export const scope = 'playback:read';
+export const control = 'playback:control';
+export const notes = 'notes:write';
+export const supportedScopes = [scope, control, notes];
 export const path = '/mcp/private';
 export const metadata = '/.well-known/oauth-protected-resource' + path;
 const shape = z.object({

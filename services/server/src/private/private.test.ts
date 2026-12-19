@@ -8,9 +8,12 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import express from 'express';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { RoomStore } from '../store.js';
-import type { Room } from '../types.js';
-import { config, metadata, path, scope } from './config.js';
+import { toPublicRoom, type Room } from '../types.js';
+import { config, metadata, path, scope, supportedScopes, control, notes } from './config.js';
 import { OwnerOAuth } from './auth.js';
 import { project } from './playback.js';
 import { mountPrivate, privateRoutes } from './routes.js';
@@ -108,8 +111,8 @@ function http(base: string) {
   }
   const start = (changes: Record<string, string> = {}) =>
     fetch(base + '/authorize?' + new URLSearchParams({ ...auth, ...changes }), { redirect: 'manual' });
-  async function code() {
-    const result = await approve(await start());
+  async function code(permissions = scope) {
+    const result = await approve(await start({ scope: permissions }));
     assert.equal(result.status, 303);
     const url = new URL(result.headers.get('location')!);
     assert.equal(url.origin + url.pathname, c.redirect);
@@ -127,8 +130,8 @@ function http(base: string) {
       resource,
       ...changes
     });
-  async function login() {
-    const result = await exchange(await code());
+  async function login(permissions = scope) {
+    const result = await exchange(await code(permissions));
     assert.equal(result.status, 200);
     return (await result.json()) as { access_token: string; refresh_token: string; scope: string };
   }
@@ -153,7 +156,7 @@ async function fixture(t: TestContext, room = sample()) {
 test('T01 discovery and authentication before every method', async (t) => {
   const f = await fixture(t);
   const meta = await (await fetch(f.base + metadata)).json();
-  assert.deepEqual(meta, { resource, authorization_servers: [c.origin], scopes_supported: [scope] });
+  assert.deepEqual(meta, { resource, authorization_servers: [c.origin], scopes_supported: supportedScopes });
   const as = await (await fetch(f.base + '/.well-known/oauth-authorization-server')).json();
   assert.deepEqual(as.code_challenge_methods_supported, ['S256']);
   assert.equal(as.issuer, c.origin);
@@ -254,7 +257,9 @@ test('T03 read-only MCP lifecycle, empty parameters and exact fields', async (t)
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual(
       Object.keys(result.structuredContent.playback).sort(),
-      'title artist album player playing positionMs durationMs lyric nextLyric lyricsSynced lyricsSource lyricsMatchStatus'.split(' ').sort()
+      'title artist album player playing positionMs durationMs lyric nextLyric lyricsSynced lyricsSource lyricsMatchStatus'
+        .split(' ')
+        .sort()
     );
   }
 });
@@ -262,7 +267,12 @@ test('T03 read-only MCP lifecycle, empty parameters and exact fields', async (t)
 test('lyrics source is independent of LRCLIB and unrecognized text is never echoed', () => {
   const room = sample();
   const p = room.playback!;
-  Object.assign(p, { lyricsSource: '酷狗媒体会话', lyric: '窗外有孩童在嬉戏', lyricsSynced: true, lyricsMatchStatus: 'not_found' });
+  Object.assign(p, {
+    lyricsSource: '酷狗媒体会话',
+    lyric: '窗外有孩童在嬉戏',
+    lyricsSynced: true,
+    lyricsMatchStatus: 'not_found'
+  });
   const view = project(room).playback!;
   assert.equal(view.lyricsSource, '酷狗媒体会话');
   assert.equal(view.lyricsMatchStatus, 'not_found');
@@ -274,8 +284,14 @@ test('lyrics source is independent of LRCLIB and unrecognized text is never echo
 
 test('older clients report library outcomes through source labels', () => {
   const room = sample();
-  for (const [source, status] of [['LRCLIB','matched'], ['歌词加载中…','loading'], ['纯音乐','instrumental'],
-    ['歌词服务暂不可用','unavailable'], ['暂未找到同步歌词','not_found'], ['QQ 音乐界面','unknown']]) {
+  for (const [source, status] of [
+    ['LRCLIB', 'matched'],
+    ['歌词加载中…', 'loading'],
+    ['纯音乐', 'instrumental'],
+    ['歌词服务暂不可用', 'unavailable'],
+    ['暂未找到同步歌词', 'not_found'],
+    ['QQ 音乐界面', 'unknown']
+  ]) {
     room.playback!.lyricsSource = source;
     assert.equal(project(room).playback!.lyricsMatchStatus, status);
   }
@@ -357,7 +373,7 @@ const writes = [
   'seek_song',
   'refresh_sync'
 ];
-test('T07 no write handler for read or dual scopes', async (t) => {
+test('T07 read-only adapter cannot dispatch writes even with a control grant', async (t) => {
   const room = sample(),
     before = structuredClone(room);
   const f = await fixture(t, room),
@@ -516,10 +532,16 @@ test('T12 production entrypoint: original REST, five schemas, private route and 
           method: 'POST',
           headers: { Authorization: 'Bearer ' + c.secret, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            title: '比生日那天更拥挤', artist: '知鱼', album: '比生日那天更拥挤',
-            durationMs: 210000, positionMs: 12000, packageName: 'com.kugou.android',
-            lyric: '窗外有孩童在嬉戏', lyricsSource: '酷狗媒体会话',
-            lyricsMatchStatus: 'not_found', lyricsSynced: true
+            title: '比生日那天更拥挤',
+            artist: '知鱼',
+            album: '比生日那天更拥挤',
+            durationMs: 210000,
+            positionMs: 12000,
+            packageName: 'com.kugou.android',
+            lyric: '窗外有孩童在嬉戏',
+            lyricsSource: '酷狗媒体会话',
+            lyricsMatchStatus: 'not_found',
+            lyricsSynced: true
           })
         });
         assert.equal(update.status, 200);
@@ -537,6 +559,27 @@ test('T12 production entrypoint: original REST, five schemas, private route and 
           404
         );
         assert.equal((await h.rpc(c.secret)).status, 401);
+        // Exercise the actual phone-facing routes on this loopback-only synthetic test fixture.
+        const full = (await h.login(allPermissions)).access_token;
+        const queued = await (
+          await h.rpc(full, 'tools/call', {
+            name: 'set_playback_command',
+            arguments: { command: 'resume' }
+          })
+        ).json();
+        const phoneUrl = h.base + '/api/rooms/' + c.code;
+        const headers = { Authorization: 'Bearer ' + c.secret, 'Content-Type': 'application/json' };
+        const phone = await (await fetch(phoneUrl, { headers })).json();
+        assert.equal(phone.pendingCommand.type, 'play');
+        assert.equal(phone.pendingCommand.id, queued.result.structuredContent.commandId);
+        const ack = await fetch(phoneUrl + '/commands/' + phone.pendingCommand.id + '/ack', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ status: 'executed', message: 'test' })
+        });
+        assert.equal(ack.status, 200);
+        const receipt = (await (await h.rpc(full)).json()).result.structuredContent.lastCommand;
+        assert.deepEqual(receipt, { commandId: phone.pendingCommand.id, status: 'executed' });
       }
     } finally {
       if (child.exitCode === null) {
@@ -595,7 +638,255 @@ test('T14 opt-in startup recreates an empty binding, never overwrites existing d
   await reloaded.publishPlayback(c.code, c.secret, sample().playback!);
   const before = readFileSync(file);
   await reloaded.provisionBoundRoom(c.code, c.secret);
-  await assert.rejects(reloaded.provisionBoundRoom(c.code, rnd().slice(0,32)));
+  await assert.rejects(reloaded.provisionBoundRoom(c.code, rnd().slice(0, 32)));
   assert.deepEqual(readFileSync(file), before);
-  assert.equal(reloaded.authenticate(c.code,c.secret).playback?.title, 'Demo');
+  assert.equal(reloaded.authenticate(c.code, c.secret).playback?.title, 'Demo');
+});
+
+const allPermissions = supportedScopes.join(' ');
+async function bound(t: TestContext, wrong = false) {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-controls-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'rooms.json');
+  const second = { ...sample(), code: 'SECOND', secret: rnd().slice(0, 32) };
+  await writeFile(file, JSON.stringify([sample(), second]));
+  const store = new RoomStore(file);
+  await store.load();
+  const app = express();
+  mountPrivate(app, store, wrong ? { ...env, BOUND_ROOM_SECRET: second.secret } : env);
+  const h = http(await listen(t, app));
+  const room = store.authenticate(c.code, c.secret);
+  const call = async (token: string, name: string, args: unknown) =>
+    (await h.rpc(token, 'tools/call', { name, arguments: args })).json();
+  const list = async (token: string) => (await (await h.rpc(token, 'tools/list', {})).json()).result.tools;
+  return { ...h, store, room, second, call, list, file };
+}
+const cmd = 'set_playback_command',
+  search = 'search_and_play',
+  note = 'add_listening_note';
+
+test('official SDK client: Streamable HTTP initialize, discover, call, phone ACK, receipt and note', async (t) => {
+  const h = await bound(t);
+  const { access_token } = await h.login(allPermissions);
+  const sdk = new Client({ name: 'local-synthetic', version: '1.0.0' });
+  t.after(() => sdk.close());
+  await sdk.connect(
+    new StreamableHTTPClientTransport(new URL(h.base + path), {
+      requestInit: { headers: { Authorization: 'Bearer ' + access_token } }
+    })
+  );
+  const { tools } = await sdk.listTools();
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ['get_room', cmd, search, note]
+  );
+  const call = async (name: string, args: Record<string, unknown> = {}) =>
+    CallToolResultSchema.parse(await sdk.callTool({ name, arguments: args }));
+  const q = await call(cmd, { command: 'seek', positionMs: 60000 });
+  assert.equal(q.structuredContent?.status, 'queued');
+  const id = h.room.pendingCommand!.id;
+  await h.store.acknowledgeCommand(c.code, c.secret, id, 'executed', 'synthetic');
+  const view = await call('get_room');
+  assert.deepEqual(view.structuredContent?.lastCommand, { commandId: id, status: 'executed' });
+  assert.equal((await call(note, { text: 'test-note' })).structuredContent?.status, 'saved');
+  assert.equal((await call(search, { title: 'test-song' })).structuredContent?.status, 'queued');
+  assert.equal((await call(cmd, { command: 'next' })).isError, true);
+});
+
+test('owner consent lists only requested permissions, off-scope or missing read denied', async (t) => {
+  const h = await bound(t);
+  const full = await (await h.start({ scope: allPermissions })).text();
+  assert.match(full, /控制手机播放/);
+  assert.match(full, /添加听歌笔记/);
+  assert.ok(!full.includes(c.code) && !full.includes(c.secret));
+  const read = await (await h.start()).text();
+  assert.doesNotMatch(read, /控制手机播放|添加听歌笔记/);
+  for (const invalid of [notes, control, scope + ' admin', '*']) {
+    const response = await h.start({ scope: invalid });
+    assert.equal(new URL(response.headers.get('location')!).searchParams.get('error'), 'invalid_scope');
+  }
+  const denied = await h.approve(await h.start({ scope: allPermissions }), owner, 'deny');
+  assert.equal(new URL(denied.headers.get('location')!).searchParams.get('error'), 'access_denied');
+});
+
+test('four grant combinations restrict discovery and calls including well-formed writes', async (t) => {
+  const h = await bound(t);
+  for (const permissions of [scope, scope + ' ' + control, scope + ' ' + notes, allPermissions]) {
+    const { access_token: token, scope: approved } = await h.login(permissions);
+    assert.equal(approved, permissions);
+    const tools = await h.list(token);
+    const canPlay = permissions.includes(control),
+      canNote = permissions.includes(notes);
+    assert.deepEqual(
+      tools.map((a: { name: string }) => a.name),
+      ['get_room', ...(canPlay ? [cmd, search] : []), ...(canNote ? [note] : [])]
+    );
+    for (const tool of tools.slice(1)) {
+      assert.equal(tool.annotations.readOnlyHint, false);
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      assert.deepEqual(tool.securitySchemes[0].scopes, [scope, tool.name === note ? notes : control]);
+      assert.doesNotMatch(JSON.stringify(tool), /roomSecret|client_secret/);
+    }
+    if (!canPlay)
+      for (const [name, args] of [
+        [cmd, { command: 'play' }],
+        [search, { title: 'test' }]
+      ] as const)
+        assert.equal((await h.call(token, name, args)).error.code, -32602);
+    if (!canNote) assert.equal((await h.call(token, note, { text: 'test' })).error.code, -32602);
+    assert.equal((await h.call(token, 'create_room', {})).error.code, -32602);
+  }
+  assert.equal(h.room.revision, 1);
+});
+
+test('private transport maps all commands, preserves lyrics and returns redacted Android receipts', async (t) => {
+  const h = await bound(t);
+  Object.assign(h.room.playback!, {
+    lyricsSynced: true,
+    lyricsSource: '酷狗媒体会话',
+    lyricsMatchStatus: 'not_found',
+    lyric: '歌词样本'
+  });
+  const { access_token: token } = await h.login(allPermissions);
+  for (const command of ['play', 'pause', 'resume', 'previous', 'next', 'seek', 'search_play']) {
+    h.room.playback!.publishedAt = Date.now();
+    const answer =
+      command === 'search_play'
+        ? await h.call(token, search, { title: ' 歌名 ', artist: ' 歌手 ' })
+        : await h.call(token, cmd, command === 'seek' ? { command, positionMs: 0 } : { command });
+    const reply = answer.result.structuredContent;
+    assert.equal(reply.status, 'queued');
+    const pending = toPublicRoom(h.room).pendingCommand!;
+    assert.equal(pending.id, reply.commandId);
+    assert.equal(pending.type, command === 'resume' ? 'play' : command);
+    if (command === 'seek') assert.equal(pending.positionMs, 0);
+    if (command === 'search_play') assert.equal(pending.query, '歌名 歌手');
+    for (const status of ['received', command === 'previous' ? 'failed' : 'executed'] as const) {
+      await h.store.acknowledgeCommand(c.code, c.secret, pending.id, status, c.secret);
+      const read = await h.call(token, 'get_room', {});
+      assert.ok(!JSON.stringify(read).includes(c.secret));
+      const view = read.result.structuredContent;
+      assert.deepEqual(view.lastCommand, { commandId: pending.id, status });
+      assert.equal(view.playback.lyricsSource, '酷狗媒体会话');
+      assert.equal(view.playback.lyricsMatchStatus, 'not_found');
+    }
+  }
+  const readOnly = await h.login();
+  assert.equal(
+    'lastCommand' in (await h.call(readOnly.access_token, 'get_room', {})).result.structuredContent,
+    false
+  );
+});
+
+test('notes persist trimmed and track-bound, no note text or room credentials returned', async (t) => {
+  const h = await bound(t);
+  const { access_token: token } = await h.login(scope + ' ' + notes);
+  for (const pos of [undefined, 0, 40000]) {
+    const result = await h.call(token, note, { text: '  private-test  ', positionMs: pos });
+    assert.deepEqual(result.result.structuredContent, { status: 'saved', positionMs: pos ?? 8000 });
+    assert.ok(!JSON.stringify(result).includes('private-test'));
+  }
+  const check = new RoomStore(h.file);
+  await check.load();
+  const saved = check.authenticate(c.code, c.secret).notes;
+  assert.equal(saved.length, 3);
+  assert.ok(saved.every((n) => n.text === 'private-test' && n.trackTitle === 'Demo'));
+  assert.deepEqual(check.authenticate(h.second.code, h.second.secret), h.second);
+});
+
+test('malformed, cross-room, notification calls, leaked secrets and wrong binding fail closed', async (t) => {
+  const h = await bound(t);
+  const { access_token: token } = await h.login(allPermissions);
+  for (const [name, args] of [
+    [cmd, { command: 'seek' }],
+    [cmd, { command: 'next', positionMs: 0 }],
+    [cmd, { command: 'rewind' }],
+    [cmd, { command: 'seek', positionMs: -1 }],
+    [cmd, { command: 'seek', positionMs: 0.1 }],
+    [search, { title: ' ' }],
+    [search, { title: 'x'.repeat(161) }],
+    [note, { text: ' ' }],
+    [note, { text: 'x'.repeat(501) }],
+    [cmd, { command: 'pause', code: h.second.code }],
+    [search, { title: 'x', roomSecret: 'bad' }],
+    [note, { text: 'x', room: 'SECOND' }]
+  ] as const)
+    assert.equal((await h.call(token, name, args)).error.code, -32602);
+  for (const value of [c.secret, token, c.clientSecret]) {
+    const result = await h.call(token, note, { text: value });
+    assert.equal(result.result.isError, true);
+    assert.ok(!JSON.stringify(result).includes(value));
+  }
+  const response = await fetch(h.base + path, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', accept },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      params: { name: cmd, arguments: { command: 'next' } }
+    })
+  });
+  assert.equal((await response.json()).error.code, -32602);
+  const bad = await bound(t, true);
+  assert.equal(
+    (await bad.call((await bad.login(allPermissions)).access_token, cmd, { command: 'play' })).result.isError,
+    true
+  );
+  for (const f of [h, bad]) {
+    assert.equal(f.room.revision, 1);
+    assert.deepEqual(f.store.authenticate(f.second.code, f.second.secret), f.second);
+  }
+});
+
+test('offline, position limits, concurrent sends, expired commands and legacy pending protection', async (t) => {
+  const h = await bound(t);
+  const { access_token: token } = await h.login(allPermissions);
+  const send = () => h.call(token, cmd, { command: 'next' });
+  h.room.playback!.publishedAt = Date.now() - 15000;
+  assert.equal((await send()).result.content[0].text, 'NO_FRESH_PLAYBACK');
+  assert.equal((await h.call(token, note, { text: 'offline' })).result.isError, true);
+  h.room.playback!.publishedAt = Date.now();
+  assert.equal(
+    (await h.call(token, cmd, { command: 'seek', positionMs: 90001 })).result.content[0].text,
+    'POSITION_OUT_OF_RANGE'
+  );
+  const pair = await Promise.all([send(), send()]);
+  assert.equal(pair.filter((r) => r.result.structuredContent?.status === 'queued').length, 1);
+  assert.equal(pair.filter((r) => r.result.content[0].text === 'COMMAND_PENDING').length, 1);
+  assert.equal(h.room.revision, 2);
+  h.room.pendingCommand!.expiresAt = Date.now() - 1;
+  assert.equal(toPublicRoom(h.room).pendingCommand, null);
+  assert.equal((await h.call(token, 'get_room', {})).result.structuredContent.lastCommand.status, 'expired');
+  assert.equal((await send()).result.structuredContent.status, 'queued');
+  await h.store.setCommand(c.code, c.secret, { type: 'pause' });
+  assert.equal((await send()).result.content[0].text, 'COMMAND_PENDING');
+  assert.equal(toPublicRoom(h.room).pendingCommand?.type, 'pause');
+});
+
+test('refresh rotation retains consent, rejects escalation, supports reduction and revocation', async (t) => {
+  const h = await bound(t);
+  const initial = await h.login(allPermissions);
+  const rotated = await (await h.refresh(initial.refresh_token)).json();
+  assert.equal(rotated.scope, allPermissions);
+  assert.equal((await h.list(rotated.access_token)).length, 4);
+  const refresh = (token: string, permissions: string) =>
+    h.form('/token', {
+      ...client,
+      grant_type: 'refresh_token',
+      refresh_token: token,
+      scope: permissions,
+      resource
+    });
+  const narrowed = await (await refresh(rotated.refresh_token, scope)).json();
+  assert.equal(narrowed.scope, scope);
+  assert.equal((await h.list(narrowed.access_token)).length, 1);
+  assert.equal((await refresh(narrowed.refresh_token, allPermissions)).status, 400);
+  assert.equal((await h.rpc(rotated.access_token)).status, 401);
+  const next = await h.login(allPermissions);
+  await h.form('/revoke', { ...client, token: next.access_token });
+  assert.equal(
+    (await h.rpc(next.access_token, 'tools/call', { name: cmd, arguments: { command: 'play' } })).status,
+    401
+  );
+  assert.equal(h.room.revision, 1);
 });

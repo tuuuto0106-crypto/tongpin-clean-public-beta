@@ -2,6 +2,7 @@ export type PlaybackCommandType = 'play' | 'pause' | 'seek' | 'next' | 'previous
 export type CommandStatus = 'queued' | 'received' | 'executed' | 'failed';
 
 export interface PlaybackCommand {
+  expiresAt?: number;
   id: string;
   type: PlaybackCommandType;
   positionMs?: number;
@@ -89,13 +90,17 @@ const projectPlaybackPosition = (playback: PlaybackSnapshot): PlaybackSnapshot =
   return withPlayerName({ ...playback, positionMs });
 };
 
+// Only private commands carry a deadline. Android polls this projection before dispatch.
+export const commandExpired = (cmd: PlaybackCommand | null, now = Date.now()) =>
+  cmd?.expiresAt !== undefined && cmd.expiresAt <= now;
+
 export const toPublicRoom = (room: Room): PublicRoom => ({
   code: room.code,
   createdAt: room.createdAt,
   updatedAt: room.updatedAt,
   revision: room.revision,
   playback: room.playback ? projectPlaybackPosition(room.playback) : null,
-  pendingCommand: room.pendingCommand,
+  pendingCommand: commandExpired(room.pendingCommand) ? null : room.pendingCommand,
   lastCommandResult: room.lastCommandResult,
   notes: room.notes
 });
