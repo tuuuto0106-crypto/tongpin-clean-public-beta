@@ -84,6 +84,7 @@ app.post('/api/rooms/:code/playback', async (req, res) => {
       lyric: text(body.lyric, 500) ?? '',
       nextLyric: text(body.nextLyric, 500) ?? '',
       lyricsSource: text(body.lyricsSource, 120) ?? '',
+      lyricsMatchStatus: text(body.lyricsMatchStatus, 32),
       lyricsSynced: Boolean(body.lyricsSynced)
     });
     res.json(toPublicRoom(room));

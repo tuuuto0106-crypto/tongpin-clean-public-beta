@@ -33,6 +33,7 @@ export interface PlaybackSnapshot {
   lyric?: string;
   nextLyric?: string;
   lyricsSource?: string;
+  lyricsMatchStatus?: string;
   lyricsSynced?: boolean;
 }
 

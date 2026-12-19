@@ -254,8 +254,30 @@ test('T03 read-only MCP lifecycle, empty parameters and exact fields', async (t)
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual(
       Object.keys(result.structuredContent.playback).sort(),
-      'title artist album player playing positionMs durationMs lyric nextLyric lyricsSynced'.split(' ').sort()
+      'title artist album player playing positionMs durationMs lyric nextLyric lyricsSynced lyricsSource lyricsMatchStatus'.split(' ').sort()
     );
+  }
+});
+
+test('lyrics source is independent of LRCLIB and unrecognized text is never echoed', () => {
+  const room = sample();
+  const p = room.playback!;
+  Object.assign(p, { lyricsSource: '酷狗媒体会话', lyric: '窗外有孩童在嬉戏', lyricsSynced: true, lyricsMatchStatus: 'not_found' });
+  const view = project(room).playback!;
+  assert.equal(view.lyricsSource, '酷狗媒体会话');
+  assert.equal(view.lyricsMatchStatus, 'not_found');
+  assert.equal(view.lyricsSynced, true);
+  p.lyricsSource = p.lyricsMatchStatus = 'not-allowed';
+  assert.equal(project(room).playback!.lyricsSource, null);
+  assert.equal(project(room).playback!.lyricsMatchStatus, 'unknown');
+});
+
+test('older clients report library outcomes through source labels', () => {
+  const room = sample();
+  for (const [source, status] of [['LRCLIB','matched'], ['歌词加载中…','loading'], ['纯音乐','instrumental'],
+    ['歌词服务暂不可用','unavailable'], ['暂未找到同步歌词','not_found'], ['QQ 音乐界面','unknown']]) {
+    room.playback!.lyricsSource = source;
+    assert.equal(project(room).playback!.lyricsMatchStatus, status);
   }
 });
 
@@ -458,8 +480,8 @@ test('T12 production entrypoint: original REST, five schemas, private route and 
   const dir = await mkdtemp(join(tmpdir(), 'tp-regression-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'rooms.json');
-  await writeFile(file, JSON.stringify([sample()]));
   for (const enabled of ['true', 'false']) {
+    await writeFile(file, JSON.stringify([sample()]));
     const temp = express().listen(0, '127.0.0.1');
     await once(temp, 'listening');
     const port = (temp.address() as { port: number }).port;
@@ -490,6 +512,25 @@ test('T12 production entrypoint: original REST, five schemas, private route and 
         const { access_token: token } = await h.login();
         const data = await (await h.rpc(token)).json();
         assert.equal(data.result.structuredContent.playback.title, 'Demo');
+        const update = await fetch(h.base + '/api/rooms/' + c.code + '/playback', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + c.secret, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '比生日那天更拥挤', artist: '知鱼', album: '比生日那天更拥挤',
+            durationMs: 210000, positionMs: 12000, packageName: 'com.kugou.android',
+            lyric: '窗外有孩童在嬉戏', lyricsSource: '酷狗媒体会话',
+            lyricsMatchStatus: 'not_found', lyricsSynced: true
+          })
+        });
+        assert.equal(update.status, 200);
+        const snapshot = (await (await h.rpc(token)).json()).result.structuredContent.playback;
+        assert.equal(snapshot.title, '比生日那天更拥挤');
+        assert.equal(snapshot.artist, '知鱼');
+        assert.equal(snapshot.lyric, '窗外有孩童在嬉戏');
+        assert.equal(snapshot.lyricsSource, '酷狗媒体会话');
+        assert.equal(snapshot.lyricsMatchStatus, 'not_found');
+        assert.equal(snapshot.lyricsSynced, true);
+        assert.equal(snapshot.nextLyric, null);
         assert.equal(
           (await fetch(h.base + '/api/rooms/' + c.code, { headers: { Authorization: 'Bearer ' + token } }))
             .status,
